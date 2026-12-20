@@ -102,6 +102,21 @@ docker compose up -d xhs-mcp
 
 ---
 
+## Windows 本地启动（MCP 走 Docker 镜像 + 主程序跑本机代码）
+
+在 Windows 上安装并启动 **Docker Desktop** 后，只需双击根目录下的 `start_windows.bat`（或在 PowerShell 运行 `.\scripts\start_windows.ps1`）：
+
+1. 自动初始化 `data/xhs_cookies`、`logs` 与 `.env`（自动填入随机 `XHS_MCP_AUTH_TOKEN` 和固定指纹 `XHS_FP_SEED`，让容器和本机代码天然保持一致）。
+2. 自动拉取并后台启动 `xhs-mcp` Docker 镜像（`ghcr.io/pokedo0/xiaohongshu-mcp:sha-4e92e04`），通过 [docker-compose.windows.yml](docker-compose.windows.yml) 仅映射到本机 `127.0.0.1:18060`，并与本机共享 `data/xhs_cookies/cookies.json`。
+3. 自动创建/复用项目内 `.venv` 虚拟环境，直接在前台运行本机 `python -m rednote2tg_mcp` 代码，方便本地调试与热修改。
+4. 常用快捷参数：
+   ```powershell
+   .\scripts\start_windows.ps1 -NoPull -SkipInstall   # 二次启动秒开（跳过拉镜像与装依赖）
+   .\scripts\start_windows.ps1 -StopMcp               # 停止并移除 xhs-mcp 容器
+   ```
+
+---
+
 ## 本地开发与测试
 
 ```bash
