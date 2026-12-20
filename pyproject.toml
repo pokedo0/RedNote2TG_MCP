@@ -29,3 +29,6 @@ include = ["rednote2tg_mcp*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
