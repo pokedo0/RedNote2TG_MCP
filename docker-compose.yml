@@ -1,0 +1,66 @@
+services:
+  # 依赖服务：pokedo0/xiaohongshu-mcp（纯无头镜像，可独立拉取更新，主模块零改动）
+  xhs-mcp:
+    image: ${XHS_MCP_IMAGE:-ghcr.io/pokedo0/xiaohongshu-mcp:sha-4e92e04}
+    # 如需本地源码构建，可注释上面的 image 并取消注释下面 build：
+    # build:
+    #   context: ${XHS_MCP_BUILD_CONTEXT:-../xiaohongshu-mcp}
+    #   dockerfile: Dockerfile
+    container_name: xhs-mcp
+    restart: unless-stopped
+    shm_size: "1gb"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      COOKIES_PATH: /app/cookies/cookies.json
+      HOME: /app/data/home
+      XDG_CONFIG_HOME: /app/data/config
+      AUTH_TOKEN: ${XHS_MCP_AUTH_TOKEN:-}
+      XHS_FP_SEED: ${XHS_FP_SEED:-}
+      XHS_PROXY: ${XHS_PROXY:-}
+    volumes:
+      # 必须按目录挂载（不要挂载单个 cookies.json 文件），确保原子替换写回可跨容器热加载
+      - ./data/xhs_cookies:/app/cookies
+      - ./data/xhs_mcp_data:/app/data
+    # 仅需本机调试时可取消注释，不要暴露到公网 0.0.0.0
+    # ports:
+    #   - "127.0.0.1:18060:18060"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18060/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    networks:
+      - rednote_net
+
+  # 主业务服务：极简 Python 容器（无浏览器、无 Node.js）
+  rednote2tg-mcp:
+    image: ${REDNOTE2TG_MCP_IMAGE:-ghcr.io/pokedo0/rednote2tg_mcp:latest}
+    # 如需本地源码构建，可注释上面的 image 并取消注释下面 build：
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    container_name: rednote2tg-mcp
+    restart: unless-stopped
+    depends_on:
+      xhs-mcp:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      REDNOTE2TG_CONFIG: /app/config/config.yaml
+      XHS_MCP_BASE_URL: http://xhs-mcp:18060
+      XHS_MCP_AUTH_TOKEN: ${XHS_MCP_AUTH_TOKEN:-}
+      XHS_COOKIES_PATH: /app/cookies/cookies.json
+      XHS_FP_SEED: ${XHS_FP_SEED:-}
+      TELEGRAM_PROXY: ${TELEGRAM_PROXY:-}
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+      - ./data/xhs_cookies:/app/cookies
+      - ./logs:/app/logs
+    networks:
+      - rednote_net
+
+networks:
+  rednote_net:
+    driver: bridge

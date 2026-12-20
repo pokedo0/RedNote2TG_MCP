@@ -1,0 +1,34 @@
+joiner: " "
+
+length_weights:
+  1: 0.10
+  2: 0.55
+  3: 0.35
+
+required_pools:
+  - ["极简", "松弛感", "氛围感", "法式", "日系"]
+
+optional_groups:
+  attributes:
+    weight: 0.50
+    pools:
+      - ["通勤", "日常", "胶片", "清冷"]
+      - ["连衣裙", "风衣", "针织", "衬衫"]
+      - "高级感"
+
+  long_tail:
+    weight: 0.45
+    pools:
+      - ["穿搭", "搭配", "ootd"]
+      - ["街拍", "旅行", "探店"]
+
+  brands:
+    weight: 0.05
+    max_total_length: 2
+    pools:
+      - ["cos", "massimo dutti"]
+
+time_weights:
+  unlimited: 0.55
+  half_year: 0.35
+  one_week: 0.10

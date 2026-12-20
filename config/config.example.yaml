@@ -1,0 +1,103 @@
+telegram:
+  bot_token: "123456:replace-me"
+  channel_id: "@your_channel"
+  # 管理员 Telegram 用户 ID 列表（必填，否则私聊命令与风控告警不会发送）
+  admin_user_ids: []
+  # 可选：仅 Telegram Bot 使用的代理（也可用环境变量 TELEGRAM_PROXY 覆盖）
+  proxy: ""
+
+xhs_mcp:
+  # Docker Compose 内网默认地址；本机直跑可改为 http://127.0.0.1:18060
+  base_url: "http://xhs-mcp:18060"
+  # 与 xhs-mcp 的 AUTH_TOKEN 保持一致（也可用环境变量 XHS_MCP_AUTH_TOKEN 覆盖）
+  auth_token: ""
+  # 与 xhs-mcp 共享目录挂载的 cookies.json 路径，供 /update_cookie 原子更新与热加载
+  cookies_path: "data/xhs_cookies/cookies.json"
+  # 可选：当 cookies.json 尚无 seed 时的兜底指纹种子（优先使用环境变量 XHS_FP_SEED）
+  fallback_fp_seed: null
+  health_timeout_seconds: 15
+  login_timeout_seconds: 90
+  search_timeout_seconds: 180
+  detail_timeout_seconds: 120
+  qrcode_timeout_seconds: 60
+
+sources:
+  keywords:
+    # 支持多规则按权重随机抽选，rules_path 支持本地路径或远程 Raw URL（如 GitHub Gist）
+    rules:
+      - name: "item"
+        weight: 0.7
+        rules_path: "config/item_rules.example.yaml"
+      - name: "people"
+        weight: 0.3
+        rules_path: "config/people_rules.example.yaml"
+    # 筛选条件（完全对齐 xiaohongshu-mcp）
+    sort_by: "综合"       # 综合 | 最新 | 最多点赞 | 最多评论 | 最多收藏
+    note_type: "不限"     # 不限 | 视频 | 图文
+    search_scope: "不限"  # 不限 | 已看过 | 未看过 | 已关注
+    location: "不限"      # 不限 | 同城 | 附近
+    # 每轮循环使用的 max_results（1~80），基于历史生产日志与压测校准的黄金配比
+    max_results_cycle: [40, 40, 20, 40, 60]
+    # 每轮任务最多发起几次搜索（默认 1 次，保护浏览器会话避免连续空翻）
+    max_searches_per_run: 1
+
+risk_control:
+  # 搜完后点开第一篇详情前的拟人阅读停顿（秒）
+  pre_detail_min_delay_seconds: 3
+  pre_detail_max_delay_seconds: 6
+  # 相邻两篇详情抓取的随机间隔（秒）
+  detail_min_delay_seconds: 10
+  detail_max_delay_seconds: 15
+  # 任意两次发往 xiaohongshu-mcp 的浏览器请求最小间隔（秒）
+  min_request_gap_seconds: 3
+  # 滑动窗口硬限速（参考 6h 零风控压测水位留安全余量）
+  max_requests_per_10m: 15
+  max_requests_per_hour: 40
+  # 自然日累计配额硬上限（0 = 不限）
+  daily_max_searches: 40
+  daily_max_details: 200
+  # 命中 L2 限流后的冷却时长（分钟）
+  rate_limit_cooldown_minutes: 120
+  # 连续 L4 瞬时错误（超时/5xx）达到几次后自动暂停任务
+  max_consecutive_transient_errors: 2
+
+publishing:
+  # 每轮最多发布笔记篇数（推荐 5~6 篇，稳健护号）
+  notes_per_run: 6
+  note_interval_seconds: 5
+  telegram_retry_after_padding_seconds: 2
+  # 原文链接是否保留 xsec_token（默认 true，点开更不易被拦截；false 则为纯探索链接）
+  preserve_xsec_token: true
+  # 预留开关：当前 xiaohongshu-mcp 暂未返回 Live Photo 视频流，实况图默认以高清静图上传
+  upload_live_photo: false
+  max_video_size_mb: 48
+
+debug:
+  enabled: false
+
+logging:
+  level: "INFO"
+  console_enabled: true
+  file_enabled: true
+  file_path: "logs/rednote2tg_mcp.log"
+  max_bytes: 5242880
+  retention_days: 14
+  max_files: 20
+  compress_rotated: true
+
+dedup:
+  ttl_days: 14
+
+schedule:
+  timezone: "Asia/Shanghai"
+  # 基础调度间隔 + 随机抖动（分钟），避免固定整点机械触发
+  interval_minutes: 45
+  jitter_minutes: 10
+  # 每日静默休眠时段（HH:MM），夜间不执行定时抓取
+  quiet_window:
+    start: "01:00"
+    end: "07:00"
+
+storage:
+  sqlite_path: "data/rednote2tg_mcp.db"
+  media_temp_dir: "data/tmp_media"

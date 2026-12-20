@@ -1,0 +1,35 @@
+joiner: " "
+
+length_weights:
+  3: 0.15
+  4: 0.50
+  5: 0.35
+
+required_pools:
+  - ["穿搭", "街拍", "日常"]
+  - ["春季", "夏日", "简约", "复古", "温柔"]
+
+optional_groups:
+  attributes:
+    weight: 0.50
+    pools:
+      - ["白色", "黑色", "米色", "浅蓝"]
+      - ["显瘦", "通勤", "松弛感", "氛围感"]
+      - "质感"
+
+  long_tail:
+    weight: 0.40
+    pools:
+      - ["ootd", "搭配", "分享"]
+      - ["周末", "咖啡馆", "海边"]
+
+  brands:
+    weight: 0.10
+    max_total_length: 4
+    pools:
+      - ["zara", "优衣库", "cos", "ur"]
+
+time_weights:
+  unlimited: 0.55
+  half_year: 0.35
+  one_week: 0.10
