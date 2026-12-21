@@ -1,7 +1,8 @@
 services:
   # 依赖服务：pokedo0/xiaohongshu-mcp（纯无头镜像，可独立拉取更新，主模块零改动）
   xhs-mcp:
-    image: ${XHS_MCP_IMAGE:-ghcr.io/pokedo0/xiaohongshu-mcp:sha-4e92e04}
+    image: ${XHS_MCP_IMAGE:-ghcr.io/pokedo0/xiaohongshu-mcp:latest}
+    pull_policy: ${XHS_MCP_PULL_POLICY:-always}
     # 如需本地源码构建，可注释上面的 image 并取消注释下面 build：
     # build:
     #   context: ${XHS_MCP_BUILD_CONTEXT:-../xiaohongshu-mcp}

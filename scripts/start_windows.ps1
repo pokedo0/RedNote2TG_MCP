@@ -113,6 +113,7 @@ if (-not $NoPull) {
         exit $LASTEXITCODE
     }
 } else {
+    $env:XHS_MCP_PULL_POLICY = "missing"
     Write-Host "[1/3] 已跳过 xhs-mcp 镜像拉取 (-NoPull)。" -ForegroundColor Yellow
 }
 
