@@ -213,8 +213,8 @@ def test_xhs_mcp_client_search_detail_qrcode_and_auth() -> None:
                 note_vid = await client.get_note_detail("note_vid_1", "tok_v")
                 assert len(note_vid.media) == 1
                 assert note_vid.media[0].media_type is MediaType.VIDEO
-                assert note_vid.media[0].url == "https://cdn/master.mp4?sign=1"
-                assert note_vid.media[0].backup_urls == ("https://cdn/bak.mp4",)
+                assert note_vid.media[0].url == "https://cdn/bak.mp4"
+                assert note_vid.media[0].backup_urls == ("https://cdn/master.mp4?sign=1",)
             finally:
                 await client.close()
 
@@ -260,3 +260,331 @@ def test_xhs_mcp_error_classification() -> None:
 
     e5 = client._classify_error(502, None, "Bad Gateway", context="search")
     assert isinstance(e5, ProviderTransientError)
+
+
+def test_hd_image_candidates_and_token_prefixes() -> None:
+    from rednote2tg_mcp.adapters.xhs_mcp.client import _build_image_candidates
+
+    # 1. With fileId -> ci.xiaohongshu.com JPEG first, sns-img-bd second, urlDefault/urlPre fallback
+    c1 = _build_image_candidates(
+        {
+            "fileId": "1040g0083249ukhl3go6g5n5opqk5ncgp20vtpr8",
+            "urlDefault": "http://sns-webpic-qc.xhscdn.com/202609031634/abc/1040g0083249ukhl3go6g5n5opqk5ncgp20vtpr8!nd_dft_wlteh_webp_3",
+            "urlPre": "http://sns-webpic-qc.xhscdn.com/202609031634/def/1040g0083249ukhl3go6g5n5opqk5ncgp20vtpr8!nd_prv_wlteh_webp_3",
+        }
+    )
+    assert c1[0] == "https://ci.xiaohongshu.com/1040g0083249ukhl3go6g5n5opqk5ncgp20vtpr8?imageView2/format/jpeg"
+    assert c1[1] == "https://sns-img-bd.xhscdn.com/1040g0083249ukhl3go6g5n5opqk5ncgp20vtpr8"
+    assert c1[2].endswith("!nd_dft_wlteh_webp_3")
+    assert c1[3].endswith("!nd_prv_wlteh_webp_3")
+
+    # 2. Missing fileId (older MCP) with spectrum/ and notes_pre_post/ path prefixes
+    c2 = _build_image_candidates(
+        {
+            "urlDefault": "https://sns-webpic-qc.xhscdn.com/202612270100/hash123/spectrum/1040g_spec!nd_dft_wlteh_webp_3",
+            "urlPre": "https://sns-webpic-qc.xhscdn.com/202612270100/hash456/spectrum/1040g_spec!nd_prv_wlteh_webp_3",
+        }
+    )
+    assert c2[0] == "https://ci.xiaohongshu.com/spectrum/1040g_spec?imageView2/format/jpeg"
+    assert c2[1] == "https://sns-img-bd.xhscdn.com/spectrum/1040g_spec"
+
+    # 3. fileId missing prefix while urlDefault has notes_pre_post/<fileId>
+    c3 = _build_image_candidates(
+        {
+            "fileId": "1040g_new",
+            "urlDefault": "https://sns-webpic-qc.xhscdn.com/202612270100/hash/notes_pre_post/1040g_new!nd_dft_wlteh_webp_3",
+        }
+    )
+    assert c3[0] == "https://ci.xiaohongshu.com/notes_pre_post/1040g_new?imageView2/format/jpeg"
+    assert "https://ci.xiaohongshu.com/1040g_new?imageView2/format/jpeg" in c3
+
+
+def test_hd_video_h265_priority_h264_fallback_and_filters() -> None:
+    from rednote2tg_mcp.adapters.xhs_mcp.client import _pick_best_video_stream
+
+    mb = 1024 * 1024
+    video_dict = {
+        "consumer": {"originVideoKey": "pre_post/orig_001"},
+        "media": {
+            "stream": {
+                "h265": [
+                    {
+                        "masterUrl": "https://m/265_private.mp4?sign=1",
+                        "backupUrls": ["https://b/265_private.mp4"],
+                        "width": 2160,
+                        "height": 3840,
+                        "size": 20 * mb,
+                        "videoBitrate": 9000000,
+                        "streamDesc": "stream_330",
+                        "videoCodec": "hevc",
+                    },
+                    {
+                        "masterUrl": "https://m/265_1080.mp4?sign=1",
+                        "backupUrls": ["https://b/265_1080.mp4"],
+                        "width": 1080,
+                        "height": 1920,
+                        "size": 18 * mb,
+                        "videoBitrate": 4500000,
+                        "streamDesc": "WEB_309",
+                        "videoCodec": "hevc",
+                        "defaultStream": 0,
+                    },
+                    {
+                        "masterUrl": "https://m/265_540_def.mp4?sign=1",
+                        "backupUrls": ["https://b/265_540_def.mp4"],
+                        "width": 540,
+                        "height": 960,
+                        "size": 6 * mb,
+                        "videoBitrate": 1200000,
+                        "streamDesc": "WEB_259",
+                        "videoCodec": "hevc",
+                        "defaultStream": 1,
+                    },
+                ],
+                "h264": [
+                    {
+                        "masterUrl": "https://m/264_1080.mp4?sign=1",
+                        "backupUrls": ["https://b/264_1080.mp4"],
+                        "width": 1080,
+                        "height": 1920,
+                        "size": 25 * mb,
+                        "videoBitrate": 5000000,
+                        "streamDesc": "WEB_259",
+                        "videoCodec": "h264",
+                    }
+                ],
+            }
+        },
+    }
+
+    # Within 48MB: excludes stream_330, ignores defaultStream=1 bias, picks H.265 1080p, backup first
+    picked = _pick_best_video_stream(video_dict, max_video_size_bytes=48 * mb)
+    assert picked is not None
+    assert picked.url == "https://b/265_1080.mp4"
+    assert picked.backup_urls[0] == "https://m/265_1080.mp4?sign=1"
+    assert "https://sns-video-bd.xhscdn.com/pre_post/orig_001" in picked.backup_urls
+
+    # When H.265 exceeds budget (60MB > 48MB), falls back to H.264 within 48MB
+    h265_over = {
+        "media": {
+            "stream": {
+                "h265": [
+                    {
+                        "masterUrl": "https://m/265_big.mp4",
+                        "backupUrls": ["https://b/265_big.mp4"],
+                        "width": 2160,
+                        "height": 3840,
+                        "size": 60 * mb,
+                        "streamDesc": "WEB_309",
+                    }
+                ],
+                "h264": [
+                    {
+                        "masterUrl": "https://m/264_ok.mp4",
+                        "backupUrls": ["https://b/264_ok.mp4"],
+                        "width": 1080,
+                        "height": 1920,
+                        "size": 30 * mb,
+                        "streamDesc": "WEB_259",
+                    }
+                ],
+            }
+        }
+    }
+    picked_fb = _pick_best_video_stream(h265_over, max_video_size_bytes=48 * mb)
+    assert picked_fb is not None
+    assert picked_fb.url == "https://b/264_ok.mp4"
+
+    # Empty stream -> originVideoKey fallback
+    picked_origin = _pick_best_video_stream(
+        {"consumer": {"originVideoKey": "pre_post/only_origin"}},
+        max_video_size_bytes=48 * mb,
+    )
+    assert picked_origin is not None
+    assert picked_origin.url == "https://sns-video-bd.xhscdn.com/pre_post/only_origin"
+
+
+def test_live_photo_h265_priority_and_backup_urls() -> None:
+    from rednote2tg_mcp.adapters.xhs_mcp.client import _extract_live_photo_video_urls
+
+    urls = _extract_live_photo_video_urls(
+        {
+            "livePhoto": True,
+            "stream": {
+                "h264": [
+                    {
+                        "masterUrl": "https://m/live_264.mp4?sign=1",
+                        "backupUrls": ["https://b/live_264.mp4"],
+                        "weight": 100,
+                    }
+                ],
+                "h265": [
+                    {
+                        "masterUrl": "https://m/live_265.mp4?sign=1",
+                        "backupUrls": ["https://b/live_265.mp4"],
+                        "weight": 80,
+                    }
+                ],
+            },
+        }
+    )
+    assert urls == (
+        "https://b/live_265.mp4",
+        "https://m/live_265.mp4?sign=1",
+        "https://b/live_264.mp4",
+        "https://m/live_264.mp4?sign=1",
+    )
+
+
+def test_video_avoids_silent_fmp4_m4s_and_picks_1080p_muxed_mp4() -> None:
+    """Regression based on 2026-12 live XHS payload: EF5 streams are silent fMP4/.m4s while EF4 has 1080p muxed MP4."""
+    from rednote2tg_mcp.adapters.xhs_mcp.client import _pick_best_video_stream
+
+    mb = 1024 * 1024
+    live_style_video = {
+        "media": {
+            "stream": {
+                "EF4": [
+                    {
+                        "streamDesc": "WEB_259",
+                        "format": "mp4",
+                        "videoCodec": "EF4",
+                        "audioCodec": "aac",
+                        "audioChannels": 2,
+                        "width": 1280,
+                        "height": 720,
+                        "size": 3 * mb,
+                        "videoBitrate": 1042854,
+                        "backupUrls": ["http://bak/720p_259.mp4"],
+                        "masterUrl": "http://master/720p_259.mp4",
+                    },
+                    {
+                        "streamDesc": "1080p_261",
+                        "format": "mp4",
+                        "videoCodec": "EF4",
+                        "audioCodec": "aac",
+                        "audioChannels": 2,
+                        "width": 1920,
+                        "height": 1080,
+                        "size": 9 * mb,
+                        "videoBitrate": 2772157,
+                        "backupUrls": ["http://bak/1080p_261.mp4"],
+                        "masterUrl": "http://master/1080p_261.mp4",
+                    },
+                ],
+                "EF5": [
+                    {
+                        "streamDesc": "FMP4_2K4K_3102_web",
+                        "format": "fmp4",
+                        "videoCodec": "EF5",
+                        "audioCodec": "",
+                        "audioChannels": 0,
+                        "width": 3840,
+                        "height": 2160,
+                        "size": 17 * mb,
+                        "videoBitrate": 5334977,
+                        "backupUrls": ["http://bak/4k_3102.m4s"],
+                        "masterUrl": "http://master/4k_3102.m4s",
+                    }
+                ],
+            }
+        }
+    }
+    picked = _pick_best_video_stream(live_style_video, max_video_size_bytes=48 * mb)
+    assert picked is not None
+    assert picked.url == "http://bak/1080p_261.mp4"
+    assert picked.width == 1920
+    assert picked.height == 1080
+
+
+def test_video_note_includes_hd_cover_before_video() -> None:
+    async def detail(req: web.Request) -> web.Response:
+        body = await req.json()
+        if body["feed_id"] == "vid_with_cover":
+            return web.json_response(
+                {
+                    "success": True,
+                    "data": {
+                        "note": {
+                            "noteId": "vid_with_cover",
+                            "xsecToken": "tok",
+                            "title": "带封面视频",
+                            "desc": "",
+                            "type": "video",
+                            "imageList": [
+                                {
+                                    "width": 1080,
+                                    "height": 1920,
+                                    "fileId": "notes_pre_post/cover_fid_1",
+                                    "urlDefault": "https://sns-webpic-qc.xhscdn.com/202612270200/abc/notes_pre_post/cover_fid_1!nd_dft_wlteh_webp_3",
+                                }
+                            ],
+                            "video": {
+                                "media": {
+                                    "stream": {
+                                        "EF4": [
+                                            {
+                                                "format": "mp4",
+                                                "audioCodec": "aac",
+                                                "audioChannels": 2,
+                                                "width": 1080,
+                                                "height": 1920,
+                                                "size": 5 * 1024 * 1024,
+                                                "backupUrls": ["http://bak/v1.mp4"],
+                                                "masterUrl": "http://master/v1.mp4",
+                                            }
+                                        ]
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+            )
+        return web.json_response(
+            {
+                "success": True,
+                "data": {
+                    "note": {
+                        "noteId": "vid_frame_fallback",
+                        "xsecToken": "tok",
+                        "title": "无imageList首帧兜底",
+                        "desc": "",
+                        "type": "video",
+                        "video": {
+                            "image": {"firstFrameFileid": "notes_pre_post/frame_fid_2"},
+                            "media": {
+                                "stream": {
+                                    "EF4": [
+                                        {
+                                            "format": "mp4",
+                                            "backupUrls": ["http://bak/v2.mp4"],
+                                        }
+                                    ]
+                                }
+                            },
+                        },
+                    }
+                },
+            }
+        )
+
+    async def _run() -> None:
+        async def _exercise(base_url: str) -> None:
+            client = XhsMcpClient(XhsMcpConfig(base_url=base_url))
+            try:
+                n1 = await client.get_note_detail("vid_with_cover", "tok")
+                assert [m.media_type for m in n1.media] == [MediaType.IMAGE, MediaType.VIDEO]
+                assert n1.media[0].url == "https://ci.xiaohongshu.com/notes_pre_post/cover_fid_1?imageView2/format/jpeg"
+                assert n1.media[1].url == "http://bak/v1.mp4"
+
+                n2 = await client.get_note_detail("vid_frame_fallback", "tok")
+                assert [m.media_type for m in n2.media] == [MediaType.IMAGE, MediaType.VIDEO]
+                assert n2.media[0].url == "https://ci.xiaohongshu.com/notes_pre_post/frame_fid_2?imageView2/format/jpeg"
+                assert n2.media[1].url == "http://bak/v2.mp4"
+            finally:
+                await client.close()
+
+        await _with_mock_server({"POST /api/v1/feeds/detail": detail}, _exercise)
+
+    asyncio.run(_run())

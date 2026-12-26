@@ -40,9 +40,10 @@ def _guess_extension(url: str, content_type: str, media_type: MediaType) -> str:
     suffix = Path(path).suffix.lower()
     if suffix in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".mov"):
         return ".jpg" if suffix == ".jpeg" else suffix
-    guessed = mimetypes.guess_extension(ct) if ct else None
-    if guessed:
-        return ".jpg" if guessed == ".jpe" else guessed
+    if ct and ct not in ("application/octet-stream", "binary/octet-stream"):
+        guessed = mimetypes.guess_extension(ct)
+        if guessed:
+            return ".jpg" if guessed == ".jpe" else guessed
     return ".mp4" if media_type is MediaType.VIDEO else ".jpg"
 
 
@@ -102,9 +103,10 @@ class MediaDownloader:
                 )
                 live_video_path: Path | None = None
                 if item.media_type is MediaType.LIVE_PHOTO and item.live_video_url:
+                    live_candidates = (item.live_video_url, *item.live_video_backup_urls)
                     try:
                         live_video_path = await self._download_with_fallbacks(
-                            (item.live_video_url,),
+                            live_candidates,
                             target_dir=target_dir,
                             stem=f"live_{idx:02d}",
                             media_type=MediaType.VIDEO,

@@ -4,7 +4,7 @@ import base64
 import logging
 import re
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 
@@ -109,27 +109,234 @@ def _build_note_url(note_id: str, xsec_token: str) -> str:
     return base
 
 
-def _extract_live_photo_video_url(image_dict: dict[str, Any]) -> str | None:
-    """Extension hook for future upstream Live Photo video stream support.
+def _dedupe_urls(urls: list[str]) -> tuple[str, ...]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in urls:
+        u = str(raw or "").strip()
+        if u and u not in seen:
+            seen.add(u)
+            result.append(u)
+    return tuple(result)
 
-    Current pokedo0/xiaohongshu-mcp DetailImageInfo only exposes:
-      width, height, urlDefault, urlPre, livePhoto (bool).
-    If a future release exposes a live video stream URL field, parse it here without
-    touching the rest of the pipeline.
-    """
-    stream = image_dict.get("stream")
-    if isinstance(stream, dict):
-        for codec in ("h264", "h265", "av1"):
-            candidates = stream.get(codec)
-            if isinstance(candidates, list):
-                for entry in candidates:
-                    if isinstance(entry, dict) and entry.get("masterUrl"):
-                        return str(entry["masterUrl"])
+
+def _extract_image_token_from_url(url: str) -> str:
+    """Extract XHS image storage token (preserving spectrum/ or notes_pre_post/ prefixes)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlsplit(raw)
+    host = (parsed.netloc or "").lower()
+    if not any(h in host for h in ("xhscdn.com", "xiaohongshu.com")):
+        return ""
+    parts = [p for p in parsed.path.split("/") if p]
+    if not parts:
+        return ""
+    # Signed CDN path: /<timestamp>/<hash>/<token...> (e.g. /202609031634/<sig>/spectrum/<id>!nd_dft_...)
+    if len(parts) >= 3 and parts[0].isdigit() and len(parts[0]) >= 8:
+        token_path = "/".join(parts[2:])
+    elif "ci.xiaohongshu.com" in host or "sns-img-" in host:
+        token_path = "/".join(parts)
+    else:
+        return ""
+    return token_path.split("!", 1)[0].strip("/")
+
+
+def _build_image_candidates(image_dict: dict[str, Any]) -> tuple[str, ...]:
+    """Build watermark-free HD JPEG URL first, then unauthenticated/default fallbacks."""
+    url_default = str(image_dict.get("urlDefault") or image_dict.get("url_default") or "").strip()
+    url_pre = str(image_dict.get("urlPre") or image_dict.get("url_pre") or "").strip()
+    file_id = str(image_dict.get("fileId") or image_dict.get("file_id") or "").strip().strip("/")
+
+    info_urls: list[str] = []
+    raw_info_list = image_dict.get("infoList") or image_dict.get("info_list") or []
+    if isinstance(raw_info_list, list):
+        # Prefer WB_DFT over WB_PRV
+        dft = [
+            str(entry.get("url") or "").strip()
+            for entry in raw_info_list
+            if isinstance(entry, dict) and str(entry.get("imageScene") or entry.get("image_scene") or "").upper() == "WB_DFT"
+        ]
+        others = [
+            str(entry.get("url") or "").strip()
+            for entry in raw_info_list
+            if isinstance(entry, dict) and str(entry.get("imageScene") or entry.get("image_scene") or "").upper() != "WB_DFT"
+        ]
+        info_urls = [u for u in (*dft, *others) if u]
+
+    url_tokens: list[str] = []
+    for candidate_url in (url_default, *info_urls, url_pre):
+        tok = _extract_image_token_from_url(candidate_url)
+        if tok and tok not in url_tokens:
+            url_tokens.append(tok)
+
+    tokens: list[str] = []
+    if file_id:
+        # If URL token carries a directory prefix like spectrum/<file_id> or notes_pre_post/<file_id>, try it first
+        prefixed = next((t for t in url_tokens if t.endswith(f"/{file_id}")), None)
+        if prefixed:
+            tokens.append(prefixed)
+        tokens.append(file_id)
+    for tok in url_tokens:
+        if tok not in tokens:
+            tokens.append(tok)
+
+    urls: list[str] = []
+    for tok in tokens:
+        urls.append(f"https://ci.xiaohongshu.com/{tok}?imageView2/format/jpeg")
+    for tok in tokens:
+        urls.append(f"https://sns-img-bd.xhscdn.com/{tok}")
+    if url_default:
+        urls.append(url_default)
+    urls.extend(info_urls)
+    if url_pre:
+        urls.append(url_pre)
+    return _dedupe_urls(urls)
+
+
+def _codec_tier(bucket_key: str, entry: dict[str, Any]) -> int:
+    """Codec priority: H.265/HEVC (0) -> H.264/AVC (1) -> others (2)."""
+    key = str(bucket_key or "").lower()
+    codec = str(entry.get("videoCodec") or entry.get("video_codec") or "").lower()
+    if any(m in key or m in codec for m in ("265", "hevc", "hvc1", "hev1", "ef5")):
+        return 0
+    if any(m in key or m in codec for m in ("264", "avc", "ef4")):
+        return 1
+    return 2
+
+
+def _stream_desc(entry: dict[str, Any]) -> str:
+    return str(entry.get("streamDesc") or entry.get("stream_desc") or "").strip().lower()
+
+
+def _stream_size(entry: dict[str, Any]) -> int:
+    raw = entry.get("size")
+    return int(raw) if isinstance(raw, (int, float)) and raw > 0 else 0
+
+
+def _stream_bitrate(entry: dict[str, Any]) -> int:
+    for key in ("avgBitrate", "avg_bitrate", "videoBitrate", "video_bitrate"):
+        val = entry.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+    return 0
+
+
+def _stream_pixels(entry: dict[str, Any]) -> int:
+    w = entry.get("width")
+    h = entry.get("height")
+    if isinstance(w, (int, float)) and isinstance(h, (int, float)) and w > 0 and h > 0:
+        return int(w) * int(h)
+    return 0
+
+
+def _stream_urls(entry: dict[str, Any]) -> list[str]:
+    """Return URLs for a single stream: unauthenticated backupUrls first, signed masterUrl fallback."""
+    raw_backups = entry.get("backupUrls") or entry.get("backup_urls") or []
+    backups = [str(u).strip() for u in raw_backups if isinstance(u, str) and u.strip()]
+    master = str(entry.get("masterUrl") or entry.get("master_url") or "").strip()
+    urls = list(backups)
+    if master:
+        urls.append(master)
+    return urls
+
+
+def _collect_stream_entries(stream_dict: Any) -> list[tuple[int, dict[str, Any]]]:
+    if not isinstance(stream_dict, dict):
+        return []
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    for bucket_key, bucket in stream_dict.items():
+        if not isinstance(bucket, list):
+            continue
+        for entry in bucket:
+            if not isinstance(entry, dict):
+                continue
+            if not _stream_urls(entry):
+                continue
+            candidates.append((_codec_tier(bucket_key, entry), entry))
+    return candidates
+
+
+def _filter_non_private_streams(
+    entries: list[tuple[int, dict[str, Any]]],
+) -> list[tuple[int, dict[str, Any]]]:
+    """Exclude private obfuscated streams (stream_xxx) unless all candidates are private."""
+    non_private = [pair for pair in entries if not _stream_desc(pair[1]).startswith("stream_")]
+    return non_private if non_private else entries
+
+
+def _has_audio_track(entry: dict[str, Any]) -> bool:
+    if str(entry.get("audioCodec") or entry.get("audio_codec") or "").strip():
+        return True
+    for key in ("audioChannels", "audio_channels", "audioBitrate", "audio_bitrate"):
+        val = entry.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            return True
+    return False
+
+
+def _is_fmp4_or_video_only(
+    entry: dict[str, Any],
+    *,
+    note_has_audio_stream: bool,
+) -> bool:
+    """Detect DASH fragmented .m4s / video-only streams lacking audio tracks."""
+    fmt = str(entry.get("format") or "").strip().lower()
+    desc = _stream_desc(entry)
+    urls = _stream_urls(entry)
+    all_m4s = bool(urls) and all(urlsplit(u).path.lower().endswith(".m4s") for u in urls)
+    if fmt == "fmp4" or desc.startswith("fmp4") or all_m4s:
+        return True
+    if note_has_audio_stream and not _has_audio_track(entry):
+        return True
+    return False
+
+
+def _prefer_muxed_mp4_streams(
+    entries: list[tuple[int, dict[str, Any]]],
+) -> list[tuple[int, dict[str, Any]]]:
+    """Prefer complete muxed MP4 streams (with audio) over DASH video-only fMP4/.m4s segments."""
+    note_has_audio = any(_has_audio_track(entry) for _, entry in entries)
+    muxed = [
+        pair
+        for pair in entries
+        if not _is_fmp4_or_video_only(pair[1], note_has_audio_stream=note_has_audio)
+    ]
+    return muxed if muxed else entries
+
+
+def _extract_live_photo_video_urls(image_dict: dict[str, Any]) -> tuple[str, ...]:
+    """Extract Live Photo video stream URLs (H.265 first, H.264 fallback, backupUrls before masterUrl)."""
+    candidates = _prefer_muxed_mp4_streams(
+        _filter_non_private_streams(_collect_stream_entries(image_dict.get("stream")))
+    )
+
+    urls: list[str] = []
+    if candidates:
+        ordered = sorted(
+            candidates,
+            key=lambda pair: (
+                pair[0],
+                -(int(pair[1].get("weight") or 0)),
+                -_stream_pixels(pair[1]),
+                -_stream_bitrate(pair[1]),
+                -_stream_size(pair[1]),
+            ),
+        )
+        for _, entry in ordered:
+            urls.extend(_stream_urls(entry))
+
     for direct_key in ("liveVideoUrl", "live_video_url", "videoUrl"):
         val = image_dict.get(direct_key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
-    return None
+            urls.append(val.strip())
+
+    return _dedupe_urls(urls)
+
+
+def _extract_live_photo_video_url(image_dict: dict[str, Any]) -> str | None:
+    urls = _extract_live_photo_video_urls(image_dict)
+    return urls[0] if urls else None
 
 
 def _pick_best_video_stream(
@@ -137,72 +344,89 @@ def _pick_best_video_stream(
     *,
     max_video_size_bytes: int,
 ) -> MediaItem | None:
-    """Pick the best Telegram-compatible video stream (preferring H.264 within size budget)."""
-    media = video_dict.get("media") if isinstance(video_dict, dict) else None
-    streams_by_codec = media.get("stream") if isinstance(media, dict) else None
-    if not isinstance(streams_by_codec, dict):
+    """Pick highest-quality playable video stream within size budget: H.265 first, H.264 fallback.
+
+    Filters out private stream_* variants and video-only fMP4/.m4s DASH tracks (when muxed MP4
+    streams exist), ignores defaultStream bias, orders unauthenticated backupUrls before signed
+    masterUrl, and falls back to consumer.originVideoKey.
+    """
+    if not isinstance(video_dict, dict):
         return None
 
-    codec_priority = ("h264", "h265", "av1", "h266")
-    ordered_codecs = list(codec_priority) + [
-        c for c in streams_by_codec.keys() if c not in codec_priority
-    ]
+    consumer = video_dict.get("consumer") if isinstance(video_dict.get("consumer"), dict) else {}
+    origin_key = str(
+        consumer.get("originVideoKey") or consumer.get("origin_video_key") or ""
+    ).strip().lstrip("/")
+    origin_url = f"https://sns-video-bd.xhscdn.com/{origin_key}" if origin_key else ""
 
-    all_candidates: list[tuple[int, dict[str, Any]]] = []
-    for priority_idx, codec in enumerate(ordered_codecs):
-        bucket = streams_by_codec.get(codec)
-        if not isinstance(bucket, list):
-            continue
-        for item in bucket:
-            if not isinstance(item, dict):
-                continue
-            master = str(item.get("masterUrl") or "").strip()
-            backups = [str(u).strip() for u in (item.get("backupUrls") or []) if str(u).strip()]
-            if not master and not backups:
-                continue
-            all_candidates.append((priority_idx, item))
+    media = video_dict.get("media") if isinstance(video_dict.get("media"), dict) else None
+    streams_by_codec = (
+        media.get("stream")
+        if isinstance(media, dict) and isinstance(media.get("stream"), dict)
+        else video_dict.get("stream")
+    )
 
+    all_candidates = _prefer_muxed_mp4_streams(
+        _filter_non_private_streams(_collect_stream_entries(streams_by_codec))
+    )
     if not all_candidates:
+        if origin_url:
+            return MediaItem(media_type=MediaType.VIDEO, url=origin_url)
         return None
-
-    def _stream_size(entry: dict[str, Any]) -> int:
-        raw_size = entry.get("size")
-        return int(raw_size) if isinstance(raw_size, (int, float)) and raw_size > 0 else 0
 
     within_limit = [
-        pair for pair in all_candidates
+        pair
+        for pair in all_candidates
         if _stream_size(pair[1]) == 0 or _stream_size(pair[1]) <= max_video_size_bytes
     ]
-    pool = within_limit if within_limit else all_candidates
-
-    # Prefer earlier codec (H.264 first), then defaultStream, then higher resolution/bitrate
-    def _sort_key(pair: tuple[int, dict[str, Any]]) -> tuple[int, int, int, int]:
-        prio, item = pair
-        pixels = int(item.get("width") or 0) * int(item.get("height") or 0)
-        bitrate = int(item.get("videoBitrate") or item.get("avgBitrate") or 0)
-        is_default = 1 if item.get("defaultStream") else 0
-        # Lower prio is better; higher pixels/bitrate/is_default is better
-        return (-prio, is_default, pixels, bitrate)
 
     if within_limit:
-        _, chosen = max(pool, key=_sort_key)
+        # Rank strictly by codec tier (H.265 -> H.264 -> other), then resolution and bitrate
+        # descending (never let low-res defaultStream or WEB_720P beat full-HD muxed MP4).
+        best_tier = min(pair[0] for pair in within_limit)
+        tier_pool = [pair for pair in within_limit if pair[0] == best_tier]
+        _, chosen = max(
+            tier_pool,
+            key=lambda pair: (
+                _stream_pixels(pair[1]),
+                _stream_bitrate(pair[1]),
+                _stream_size(pair[1]),
+            ),
+        )
+        # Keep remaining within-limit streams as download fallbacks (e.g. H.264 if H.265 CDN fails)
+        fallback_entries = sorted(
+            [pair for pair in within_limit if pair[1] is not chosen],
+            key=lambda pair: (
+                pair[0],
+                -_stream_pixels(pair[1]),
+                -_stream_bitrate(pair[1]),
+                -_stream_size(pair[1]),
+            ),
+        )
     else:
         # All streams exceed Telegram limit -> choose smallest stream to maximize upload success
-        _, chosen = min(pool, key=lambda pair: (_stream_size(pair[1]) or 10**12, pair[0]))
+        ordered_small = sorted(
+            all_candidates,
+            key=lambda pair: (_stream_size(pair[1]) or 10**12, pair[0]),
+        )
+        _, chosen = ordered_small[0]
+        fallback_entries = ordered_small[1:]
 
-    master = str(chosen.get("masterUrl") or "").strip()
-    backups = tuple(
-        str(u).strip() for u in (chosen.get("backupUrls") or []) if str(u).strip() and str(u).strip() != master
-    )
-    primary_url = master or (backups[0] if backups else "")
-    remaining_backups = backups if master else backups[1:]
-    if not primary_url:
+    candidate_urls: list[str] = list(_stream_urls(chosen))
+    for _, fb in fallback_entries[:2]:
+        candidate_urls.extend(_stream_urls(fb))
+    if origin_url:
+        candidate_urls.append(origin_url)
+
+    deduped = _dedupe_urls(candidate_urls)
+    if not deduped:
         return None
+
     size_val = _stream_size(chosen) or None
     return MediaItem(
         media_type=MediaType.VIDEO,
-        url=primary_url,
-        backup_urls=remaining_backups,
+        url=deduped[0],
+        backup_urls=deduped[1:],
         width=int(chosen["width"]) if chosen.get("width") else None,
         height=int(chosen["height"]) if chosen.get("height") else None,
         size_bytes=size_val,
@@ -529,40 +753,59 @@ class XhsMcpClient:
         )
 
         media_items: list[MediaItem] = []
+        for img in note_dict.get("imageList") or []:
+            if not isinstance(img, dict):
+                continue
+            img_candidates = _build_image_candidates(img)
+            if not img_candidates:
+                continue
+            img_url, backups = img_candidates[0], img_candidates[1:]
+            is_live = bool(img.get("livePhoto") or img.get("live_photo"))
+            live_urls = _extract_live_photo_video_urls(img) if is_live else ()
+            live_video_url = live_urls[0] if live_urls else None
+            live_video_backups = live_urls[1:] if len(live_urls) > 1 else ()
+            media_type = (
+                MediaType.LIVE_PHOTO
+                if (note_type != "video" and self._upload_live_photo and is_live and live_video_url)
+                else MediaType.IMAGE
+            )
+            media_items.append(
+                MediaItem(
+                    media_type=media_type,
+                    url=img_url,
+                    backup_urls=backups,
+                    width=int(img["width"]) if img.get("width") else None,
+                    height=int(img["height"]) if img.get("height") else None,
+                    live_video_url=live_video_url if media_type is MediaType.LIVE_PHOTO else None,
+                    live_video_backup_urls=(
+                        live_video_backups if media_type is MediaType.LIVE_PHOTO else ()
+                    ),
+                )
+            )
+
         if note_type == "video" and isinstance(note_dict.get("video"), dict):
+            video_dict = note_dict["video"]
+            # If imageList is empty on a video note, fall back to video.image.firstFrameFileid / thumbnailFileid
+            if not media_items and isinstance(video_dict.get("image"), dict):
+                vid_img = video_dict["image"]
+                cover_fid = str(
+                    vid_img.get("firstFrameFileid") or vid_img.get("thumbnailFileid") or ""
+                ).strip().strip("/")
+                if cover_fid:
+                    cover_cands = _build_image_candidates({"fileId": cover_fid})
+                    if cover_cands:
+                        media_items.append(
+                            MediaItem(
+                                media_type=MediaType.IMAGE,
+                                url=cover_cands[0],
+                                backup_urls=cover_cands[1:],
+                            )
+                        )
             video_item = _pick_best_video_stream(
-                note_dict["video"], max_video_size_bytes=self._max_video_size_bytes
+                video_dict, max_video_size_bytes=self._max_video_size_bytes
             )
             if video_item is not None:
                 media_items.append(video_item)
-
-        if not media_items:
-            for img in note_dict.get("imageList") or []:
-                if not isinstance(img, dict):
-                    continue
-                img_url = str(img.get("urlDefault") or img.get("urlPre") or "").strip()
-                if not img_url:
-                    continue
-                backups = tuple(
-                    u for u in (str(img.get("urlPre") or "").strip(),) if u and u != img_url
-                )
-                is_live = bool(img.get("livePhoto"))
-                live_video_url = _extract_live_photo_video_url(img) if is_live else None
-                media_type = (
-                    MediaType.LIVE_PHOTO
-                    if (self._upload_live_photo and is_live and live_video_url)
-                    else MediaType.IMAGE
-                )
-                media_items.append(
-                    MediaItem(
-                        media_type=media_type,
-                        url=img_url,
-                        backup_urls=backups,
-                        width=int(img["width"]) if img.get("width") else None,
-                        height=int(img["height"]) if img.get("height") else None,
-                        live_video_url=live_video_url if media_type is MediaType.LIVE_PHOTO else None,
-                    )
-                )
 
         pub_time = note_dict.get("time")
         publish_time_ms = int(pub_time) if isinstance(pub_time, (int, float)) and pub_time > 0 else None

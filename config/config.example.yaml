@@ -68,7 +68,7 @@ publishing:
   telegram_retry_after_padding_seconds: 2
   # 原文链接是否保留 xsec_token（默认 true，点开更不易被拦截；false 则为纯探索链接）
   preserve_xsec_token: true
-  # 预留开关：当前 xiaohongshu-mcp 暂未返回 Live Photo 视频流，实况图默认以高清静图上传
+  # true = 实况图以 Telegram Live Photo 上传（视频流下载失败自动降级静图）；false = 按高清静图上传
   upload_live_photo: false
   max_video_size_mb: 48
 

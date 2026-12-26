@@ -156,3 +156,92 @@ def test_publisher_chunking_and_no_text_fallback(tmp_path: Path) -> None:
         assert all(name != "send_message" for name, _ in bad_bot.calls)
 
     asyncio.run(_run())
+
+
+def test_live_photo_video_backup_fallback(tmp_path: Path) -> None:
+    async def _run() -> None:
+        async def ok_img(_req: web.Request) -> web.Response:
+            return web.Response(body=b"\xff\xd8\xffimg", content_type="image/jpeg")
+
+        async def fail_live(_req: web.Request) -> web.Response:
+            return web.Response(status=403, text="forbidden")
+
+        async def ok_live_bak(_req: web.Request) -> web.Response:
+            return web.Response(body=b"live-video-ok", content_type="video/mp4")
+
+        app = web.Application()
+        app.router.add_get("/hd.jpg", ok_img)
+        app.router.add_get("/live_265.mp4", fail_live)
+        app.router.add_get("/live_264.mp4", ok_live_bak)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+
+        dl = MediaDownloader(tmp_path / "tmp_media", retries=0)
+        try:
+            note = Note(
+                note_id="live01",
+                xsec_token="t",
+                title="live",
+                description="",
+                note_type="normal",
+                url="https://www.xiaohongshu.com/explore/live01",
+                media=(
+                    MediaItem(
+                        media_type=MediaType.LIVE_PHOTO,
+                        url=f"http://127.0.0.1:{port}/hd.jpg",
+                        live_video_url=f"http://127.0.0.1:{port}/live_265.mp4",
+                        live_video_backup_urls=(f"http://127.0.0.1:{port}/live_264.mp4",),
+                    ),
+                ),
+            )
+            items = await dl.download_note_media(note)
+            assert len(items) == 1
+            assert items[0].path.read_bytes() == b"\xff\xd8\xffimg"
+            assert items[0].live_video_path is not None
+            assert items[0].live_video_path.read_bytes() == b"live-video-ok"
+        finally:
+            await dl.close()
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_guess_extension_ignores_octet_stream_for_m4s_video() -> None:
+    from rednote2tg_mcp.media import _guess_extension
+
+    assert _guess_extension("http://cdn/video.m4s?b=1", "application/octet-stream", MediaType.VIDEO) == ".mp4"
+    assert _guess_extension("http://cdn/pic", "application/octet-stream", MediaType.IMAGE) == ".jpg"
+
+
+def test_publisher_sends_video_with_cover_as_media_group(tmp_path: Path) -> None:
+    cover = tmp_path / "cover.jpg"
+    video = tmp_path / "video.mp4"
+    cover.write_bytes(b"\xff\xd8\xffcover")
+    video.write_bytes(b"mp4bytes")
+    note = Note(
+        note_id="n_vid_album",
+        xsec_token="tok",
+        title="封面+视频测试",
+        description="正文",
+        note_type="video",
+        url="https://www.xiaohongshu.com/explore/n_vid_album",
+    )
+    media = [
+        DownloadedMedia(item=MediaItem(MediaType.IMAGE, "https://ci.xiaohongshu.com/cover"), path=cover),
+        DownloadedMedia(item=MediaItem(MediaType.VIDEO, "https://bak/video.mp4"), path=video),
+    ]
+
+    async def _run() -> None:
+        bot = _FakeBot()
+        pub = TelegramPublisher(bot, "@chan")
+        res = await pub.publish_note(note, media)
+        assert res.status is PublishStatus.SENT
+        assert len(res.telegram_message_ids) == 2
+        assert len(bot.calls) == 1
+        assert bot.calls[0][0] == "send_media_group"
+        assert bot.calls[0][1]["count"] == 2
+
+    asyncio.run(_run())

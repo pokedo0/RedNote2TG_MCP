@@ -85,7 +85,8 @@ class MediaItem:
     width: int | None = None
     height: int | None = None
     size_bytes: int | None = None
-    live_video_url: str | None = None  # Extension slot for future upstream Live Photo video stream support
+    live_video_url: str | None = None
+    live_video_backup_urls: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
