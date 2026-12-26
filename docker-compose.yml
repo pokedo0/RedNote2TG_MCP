@@ -39,6 +39,7 @@ services:
   # 主业务服务：极简 Python 容器（无浏览器、无 Node.js）
   rednote2tg-mcp:
     image: ${REDNOTE2TG_MCP_IMAGE:-ghcr.io/pokedo0/rednote2tg_mcp:latest}
+    pull_policy: ${REDNOTE2TG_MCP_PULL_POLICY:-always}
     # 如需本地源码构建，可注释上面的 image 并取消注释下面 build：
     # build:
     #   context: .
