@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import re
 from typing import Any
@@ -34,6 +35,24 @@ logger = logging.getLogger(__name__)
 
 _CHINESE_COUNT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([万wW千kK])?\+?$")
 _DATA_URI_RE = re.compile(r"^data:([^;]+);base64,(.+)$", re.DOTALL)
+_HEX_NOTE_ID_RE = re.compile(r"^[0-9a-fA-F]{24}$")
+_INITIAL_STATE_RE = re.compile(
+    r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*;?\s*</script>",
+    re.DOTALL,
+)
+_JS_UNDEFINED_RE = re.compile(r":\s*undefined\b")
+_ORIGIN_VIDEO_CDN_HOSTS = (
+    "https://sns-video-bd.xhscdn.com",
+    "https://sns-video-hw.xhscdn.com",
+)
+_H5_MOBILE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+}
 
 _VERIFICATION_MARKERS = (
     "安全验证",
@@ -209,6 +228,89 @@ def _stream_desc(entry: dict[str, Any]) -> str:
     return str(entry.get("streamDesc") or entry.get("stream_desc") or "").strip().lower()
 
 
+def _stream_type(entry: dict[str, Any]) -> int:
+    raw = entry.get("streamType")
+    if raw is None:
+        raw = entry.get("stream_type")
+    return int(raw) if isinstance(raw, (int, float)) and raw > 0 else 0
+
+
+def _is_likely_watermarked_stream(entry: dict[str, Any]) -> bool:
+    """Detect XHS transcoded playback streams known to carry official corner watermarks (e.g. 259)."""
+    st = _stream_type(entry)
+    desc = _stream_desc(entry)
+    return st == 259 or "mini_app" in desc or desc.endswith("_259")
+
+
+def _extract_origin_video_key(video_dict: dict[str, Any]) -> str:
+    if not isinstance(video_dict, dict):
+        return ""
+    consumer = video_dict.get("consumer") if isinstance(video_dict.get("consumer"), dict) else {}
+    return str(
+        consumer.get("originVideoKey") or consumer.get("origin_video_key") or ""
+    ).strip().lstrip("/")
+
+
+def _origin_video_urls(origin_key: str) -> list[str]:
+    clean = str(origin_key or "").strip().lstrip("/")
+    if not clean:
+        return []
+    return [f"{host}/{clean}" for host in _ORIGIN_VIDEO_CDN_HOSTS]
+
+
+def _stream_rank_key(pair: tuple[int, dict[str, Any]]) -> tuple[int, int, int, int, int]:
+    """Rank playable streams: highest resolution first (4K > 2K > 1080P > 720P > ...),
+    then watermark-free > H.265 > higher bitrate > larger size."""
+    tier, entry = pair
+    return (
+        _stream_pixels(entry),
+        0 if _is_likely_watermarked_stream(entry) else 1,
+        -tier,
+        _stream_bitrate(entry),
+        _stream_size(entry),
+    )
+
+
+def _extract_origin_key_from_h5_html(html: str, note_id: str) -> str:
+    """Extract consumer.originVideoKey from cookie-free mobile discovery/item HTML."""
+    m = _INITIAL_STATE_RE.search(html or "")
+    if not m:
+        return ""
+    raw_json = _JS_UNDEFINED_RE.sub(":null", m.group(1))
+    try:
+        state = json.loads(raw_json)
+    except Exception:
+        return ""
+    if not isinstance(state, dict):
+        return ""
+
+    # Mobile H5 layout: state.noteData.data.noteData.video.consumer.originVideoKey
+    note_data = (
+        state.get("noteData", {}).get("data", {}).get("noteData")
+        if isinstance(state.get("noteData"), dict)
+        and isinstance(state["noteData"].get("data"), dict)
+        else None
+    )
+    if isinstance(note_data, dict):
+        key = _extract_origin_video_key(note_data.get("video"))
+        if key:
+            return key
+
+    # Fallback PC-like layout: state.note.noteDetailMap[note_id].note.video.consumer.originVideoKey
+    detail_map = (
+        state.get("note", {}).get("noteDetailMap")
+        if isinstance(state.get("note"), dict)
+        else None
+    )
+    if isinstance(detail_map, dict):
+        entry = detail_map.get(note_id)
+        if not isinstance(entry, dict) and detail_map:
+            entry = next(iter(detail_map.values()))
+        if isinstance(entry, dict) and isinstance(entry.get("note"), dict):
+            return _extract_origin_video_key(entry["note"].get("video"))
+    return ""
+
+
 def _stream_size(entry: dict[str, Any]) -> int:
     raw = entry.get("size")
     return int(raw) if isinstance(raw, (int, float)) and raw > 0 else 0
@@ -343,21 +445,23 @@ def _pick_best_video_stream(
     video_dict: dict[str, Any],
     *,
     max_video_size_bytes: int,
+    origin_key_override: str = "",
+    note_id: str = "",
 ) -> MediaItem | None:
-    """Pick highest-quality playable video stream within size budget: H.265 first, H.264 fallback.
+    """Pick highest-quality playable video stream within size budget.
 
-    Filters out private stream_* variants and video-only fMP4/.m4s DASH tracks (when muxed MP4
-    streams exist), ignores defaultStream bias, orders unauthenticated backupUrls before signed
-    masterUrl, and falls back to consumer.originVideoKey.
+    Priority:
+      1. Native watermark-free original upload via consumer.originVideoKey (bd + hw CDN mirrors);
+         size limit is enforced during download with automatic fallback if > max_video_size_bytes.
+      2. Complete muxed MP4 playback streams within budget, ranked strictly by resolution descending
+         (4K > 2K > 1080P > 720P > 540P...), then watermark-free > H.265 > H.264 > bitrate.
+      3. Excludes private stream_* variants and silent DASH fMP4/.m4s tracks when muxed MP4 exists.
     """
     if not isinstance(video_dict, dict):
         return None
 
-    consumer = video_dict.get("consumer") if isinstance(video_dict.get("consumer"), dict) else {}
-    origin_key = str(
-        consumer.get("originVideoKey") or consumer.get("origin_video_key") or ""
-    ).strip().lstrip("/")
-    origin_url = f"https://sns-video-bd.xhscdn.com/{origin_key}" if origin_key else ""
+    origin_key = _extract_origin_video_key(video_dict) or str(origin_key_override or "").strip().lstrip("/")
+    origin_urls = _origin_video_urls(origin_key)
 
     media = video_dict.get("media") if isinstance(video_dict.get("media"), dict) else None
     streams_by_codec = (
@@ -370,8 +474,13 @@ def _pick_best_video_stream(
         _filter_non_private_streams(_collect_stream_entries(streams_by_codec))
     )
     if not all_candidates:
-        if origin_url:
-            return MediaItem(media_type=MediaType.VIDEO, url=origin_url)
+        if origin_urls:
+            deduped_origin = _dedupe_urls(origin_urls)
+            return MediaItem(
+                media_type=MediaType.VIDEO,
+                url=deduped_origin[0],
+                backup_urls=deduped_origin[1:],
+            )
         return None
 
     within_limit = [
@@ -381,54 +490,45 @@ def _pick_best_video_stream(
     ]
 
     if within_limit:
-        # Rank strictly by codec tier (H.265 -> H.264 -> other), then resolution and bitrate
-        # descending (never let low-res defaultStream or WEB_720P beat full-HD muxed MP4).
-        best_tier = min(pair[0] for pair in within_limit)
-        tier_pool = [pair for pair in within_limit if pair[0] == best_tier]
-        _, chosen = max(
-            tier_pool,
-            key=lambda pair: (
-                _stream_pixels(pair[1]),
-                _stream_bitrate(pair[1]),
-                _stream_size(pair[1]),
-            ),
-        )
-        # Keep remaining within-limit streams as download fallbacks (e.g. H.264 if H.265 CDN fails)
-        fallback_entries = sorted(
-            [pair for pair in within_limit if pair[1] is not chosen],
-            key=lambda pair: (
-                pair[0],
-                -_stream_pixels(pair[1]),
-                -_stream_bitrate(pair[1]),
-                -_stream_size(pair[1]),
-            ),
-        )
+        # Rank strictly by resolution descending (4K > 2K > 1080P > 720P...),
+        # then watermark-free > H.265 > H.264 > bitrate > size.
+        ranked = sorted(within_limit, key=_stream_rank_key, reverse=True)
+        _, chosen = ranked[0]
+        fallback_entries = ranked[1:]
     else:
-        # All streams exceed Telegram limit -> choose smallest stream to maximize upload success
+        # All transcoded streams exceed Telegram limit -> choose smallest stream to maximize upload success
         ordered_small = sorted(
             all_candidates,
             key=lambda pair: (_stream_size(pair[1]) or 10**12, pair[0]),
         )
         _, chosen = ordered_small[0]
         fallback_entries = ordered_small[1:]
+        logger.warning(
+            "视频转码流全部超限: note_id=%s smallest=%.2fMB limit=%.1fMB candidates=%d",
+            note_id or "-",
+            _stream_size(chosen) / (1024 * 1024),
+            max_video_size_bytes / (1024 * 1024),
+            len(all_candidates),
+        )
 
-    candidate_urls: list[str] = list(_stream_urls(chosen))
-    for _, fb in fallback_entries[:2]:
+    candidate_urls: list[str] = list(origin_urls)
+    candidate_urls.extend(_stream_urls(chosen))
+    for _, fb in fallback_entries[:3]:
         candidate_urls.extend(_stream_urls(fb))
-    if origin_url:
-        candidate_urls.append(origin_url)
 
     deduped = _dedupe_urls(candidate_urls)
     if not deduped:
         return None
 
-    size_val = _stream_size(chosen) or None
+    # When native originVideoKey is primary, avoid stamping lower transcoded stream dimensions/size onto it
+    has_origin = bool(origin_urls)
+    size_val = None if has_origin else (_stream_size(chosen) or None)
     return MediaItem(
         media_type=MediaType.VIDEO,
         url=deduped[0],
         backup_urls=deduped[1:],
-        width=int(chosen["width"]) if chosen.get("width") else None,
-        height=int(chosen["height"]) if chosen.get("height") else None,
+        width=None if has_origin else (int(chosen["width"]) if chosen.get("width") else None),
+        height=None if has_origin else (int(chosen["height"]) if chosen.get("height") else None),
         size_bytes=size_val,
     )
 
@@ -442,13 +542,20 @@ class XhsMcpClient:
         *,
         upload_live_photo: bool = False,
         max_video_size_mb: int = 48,
+        enable_h5_origin_fallback: bool = True,
+        h5_origin_base_url: str = "https://www.xiaohongshu.com",
+        h5_origin_timeout_seconds: float = 10.0,
         session: aiohttp.ClientSession | None = None,
     ) -> None:
         self._config = config
         self._upload_live_photo = upload_live_photo
         self._max_video_size_bytes = max(1, max_video_size_mb) * 1024 * 1024
+        self._enable_h5_origin_fallback = enable_h5_origin_fallback
+        self._h5_origin_base_url = h5_origin_base_url.rstrip("/")
+        self._h5_origin_timeout_seconds = max(1.0, float(h5_origin_timeout_seconds))
         self._external_session = session is not None
         self._session = session
+        self._h5_session: aiohttp.ClientSession | None = None
 
     def update_options(
         self,
@@ -469,10 +576,61 @@ class XhsMcpClient:
             self._external_session = False
         return self._session
 
+    def _get_h5_session(self) -> aiohttp.ClientSession:
+        if self._h5_session is None or self._h5_session.closed:
+            # Dedicated cookie-free session so H5 fallback never touches or stores user cookies
+            self._h5_session = aiohttp.ClientSession(
+                headers=_H5_MOBILE_HEADERS,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            )
+        return self._h5_session
+
     async def close(self) -> None:
         if self._session is not None and not self._external_session and not self._session.closed:
             await self._session.close()
             self._session = None
+        if self._h5_session is not None and not self._h5_session.closed:
+            await self._h5_session.close()
+            self._h5_session = None
+
+    async def _fetch_h5_origin_video_key(self, note_id: str, xsec_token: str) -> str:
+        """Fetch consumer.originVideoKey from cookie-free mobile share HTML when PC detail omits it."""
+        if not self._enable_h5_origin_fallback:
+            return ""
+        is_default_public_host = self._h5_origin_base_url == "https://www.xiaohongshu.com"
+        if is_default_public_host and not _HEX_NOTE_ID_RE.match(note_id):
+            return ""
+
+        query_params = {"xsec_source": "pc_feed"}
+        if xsec_token:
+            query_params["xsec_token"] = xsec_token
+        url = f"{self._h5_origin_base_url}/discovery/item/{note_id}?{urlencode(query_params)}"
+        timeout = aiohttp.ClientTimeout(total=self._h5_origin_timeout_seconds)
+        session = self._get_h5_session()
+        try:
+            async with session.get(url, timeout=timeout) as resp:
+                if resp.status != 200:
+                    logger.debug(
+                        "H5 补查 originVideoKey 返回非 200: note_id=%s status=%d",
+                        note_id,
+                        resp.status,
+                    )
+                    return ""
+                html = await resp.text(errors="replace")
+        except Exception as exc:
+            logger.debug("H5 补查 originVideoKey 失败，回退转码流: note_id=%s err=%s", note_id, exc)
+            return ""
+
+        origin_key = _extract_origin_key_from_h5_html(html, note_id)
+        if origin_key:
+            logger.info(
+                "H5 免 Cookie 补查 originVideoKey 成功: note_id=%s origin_key=%s",
+                note_id,
+                origin_key,
+            )
+        else:
+            logger.debug("H5 补查未找到 originVideoKey，使用转码流: note_id=%s", note_id)
+        return origin_key
 
     def _headers(self, *, authenticated: bool = True) -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -801,8 +959,16 @@ class XhsMcpClient:
                                 backup_urls=cover_cands[1:],
                             )
                         )
+            origin_key_override = ""
+            if not _extract_origin_video_key(video_dict):
+                origin_key_override = await self._fetch_h5_origin_video_key(
+                    resolved_id, resolved_token
+                )
             video_item = _pick_best_video_stream(
-                video_dict, max_video_size_bytes=self._max_video_size_bytes
+                video_dict,
+                max_video_size_bytes=self._max_video_size_bytes,
+                origin_key_override=origin_key_override,
+                note_id=resolved_id,
             )
             if video_item is not None:
                 media_items.append(video_item)

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from aiohttp import web
 
 from rednote2tg_mcp.media import MediaDownloader
@@ -243,5 +245,126 @@ def test_publisher_sends_video_with_cover_as_media_group(tmp_path: Path) -> None
         assert len(bot.calls) == 1
         assert bot.calls[0][0] == "send_media_group"
         assert bot.calls[0][1]["count"] == 2
+
+    asyncio.run(_run())
+
+
+def test_media_downloader_oversize_origin_fallback_and_logging(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    hits: list[str] = []
+
+    async def _run() -> None:
+        async def big_origin(req: web.Request) -> web.Response:
+            hits.append(req.path_qs)
+            # 2 MB > 1 MB limit (detected immediately via Content-Length)
+            return web.Response(body=b"x" * (2 * 1024 * 1024), content_type="video/mp4")
+
+        async def ok_stream(req: web.Request) -> web.Response:
+            hits.append(req.path_qs)
+            return web.Response(body=b"smaller-stream-ok", content_type="video/mp4")
+
+        app = web.Application()
+        app.router.add_get("/pre_post/big_orig", big_origin)
+        app.router.add_get("/stream/1080p.mp4", ok_stream)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+
+        dl = MediaDownloader(tmp_path / "tmp_media", retries=2, max_video_size_mb=1)
+        try:
+            note = Note(
+                note_id="note_big_4k",
+                xsec_token="t",
+                title="4k",
+                description="",
+                note_type="video",
+                url="https://www.xiaohongshu.com/explore/note_big_4k",
+                media=(
+                    MediaItem(
+                        media_type=MediaType.VIDEO,
+                        # Two mirrors sharing the exact same origin path -> second must be skipped after first oversize
+                        url=f"http://127.0.0.1:{port}/pre_post/big_orig?m=bd",
+                        backup_urls=(
+                            f"http://127.0.0.1:{port}/pre_post/big_orig?m=hw",
+                            f"http://127.0.0.1:{port}/stream/1080p.mp4",
+                        ),
+                    ),
+                ),
+            )
+            with caplog.at_level(logging.INFO, logger="rednote2tg_mcp.media"):
+                items = await dl.download_note_media(note)
+            assert len(items) == 1
+            assert items[0].path.read_bytes() == b"smaller-stream-ok"
+            # Must not retry big_orig and must skip second mirror sharing path pre_post/big_orig
+            assert hits == ["/pre_post/big_orig?m=bd", "/stream/1080p.mp4"]
+            messages = [r.getMessage() for r in caplog.records]
+            assert any("视频超限回退:" in m and "note_id=note_big_4k" in m and "source=origin" in m for m in messages)
+            assert any("视频超限回退成功:" in m and "note_id=note_big_4k" in m and "fallback_source=stream" in m for m in messages)
+        finally:
+            await dl.close()
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_media_downloader_chunked_oversize_and_all_oversize_logging(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    hits: list[str] = []
+
+    async def _run() -> None:
+        async def chunked_big(req: web.Request) -> web.StreamResponse:
+            hits.append(req.path)
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "video/mp4"})
+            await resp.prepare(req)
+            # Send 1.25 MB in chunks without Content-Length (> 1 MB limit)
+            for _ in range(20):
+                try:
+                    await resp.write(b"a" * (64 * 1024))
+                except Exception:
+                    break
+            return resp
+
+        app = web.Application()
+        app.router.add_get("/pre_post/chunked_big", chunked_big)
+        app.router.add_get("/stream/also_big.mp4", chunked_big)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+
+        dl = MediaDownloader(tmp_path / "tmp_media", retries=2, max_video_size_mb=1)
+        try:
+            note = Note(
+                note_id="note_all_big",
+                xsec_token="t",
+                title="all big",
+                description="",
+                note_type="video",
+                url="https://www.xiaohongshu.com/explore/note_all_big",
+                media=(
+                    MediaItem(
+                        media_type=MediaType.VIDEO,
+                        url=f"http://127.0.0.1:{port}/pre_post/chunked_big",
+                        backup_urls=(f"http://127.0.0.1:{port}/stream/also_big.mp4",),
+                    ),
+                ),
+            )
+            with caplog.at_level(logging.WARNING, logger="rednote2tg_mcp.media"):
+                with pytest.raises(RuntimeError, match="所有媒体地址下载失败"):
+                    await dl.download_note_media(note)
+            # Neither oversize URL should be retried
+            assert hits == ["/pre_post/chunked_big", "/stream/also_big.mp4"]
+            assert not dl.note_dir("note_all_big").exists()
+            messages = [r.getMessage() for r in caplog.records]
+            assert sum("视频超限回退:" in m for m in messages) == 2
+            assert any("视频全部档位超限:" in m and "note_id=note_all_big" in m for m in messages)
+        finally:
+            await dl.close()
+            await runner.cleanup()
 
     asyncio.run(_run())

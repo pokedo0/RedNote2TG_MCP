@@ -299,11 +299,11 @@ def test_hd_image_candidates_and_token_prefixes() -> None:
     assert "https://ci.xiaohongshu.com/1040g_new?imageView2/format/jpeg" in c3
 
 
-def test_hd_video_h265_priority_h264_fallback_and_filters() -> None:
+def test_hd_video_origin_first_and_resolution_ordering() -> None:
     from rednote2tg_mcp.adapters.xhs_mcp.client import _pick_best_video_stream
 
     mb = 1024 * 1024
-    video_dict = {
+    video_with_origin = {
         "consumer": {"originVideoKey": "pre_post/orig_001"},
         "media": {
             "stream": {
@@ -357,51 +357,222 @@ def test_hd_video_h265_priority_h264_fallback_and_filters() -> None:
         },
     }
 
-    # Within 48MB: excludes stream_330, ignores defaultStream=1 bias, picks H.265 1080p, backup first
-    picked = _pick_best_video_stream(video_dict, max_video_size_bytes=48 * mb)
+    # 1. With consumer.originVideoKey: native watermark-free origin (bd + hw) comes FIRST,
+    #    followed by best non-private muxed stream (H.265 1080p) as automatic fallback.
+    picked = _pick_best_video_stream(video_with_origin, max_video_size_bytes=48 * mb)
     assert picked is not None
-    assert picked.url == "https://b/265_1080.mp4"
-    assert picked.backup_urls[0] == "https://m/265_1080.mp4?sign=1"
-    assert "https://sns-video-bd.xhscdn.com/pre_post/orig_001" in picked.backup_urls
+    assert picked.url == "https://sns-video-bd.xhscdn.com/pre_post/orig_001"
+    assert picked.backup_urls[0] == "https://sns-video-hw.xhscdn.com/pre_post/orig_001"
+    assert picked.backup_urls[1] == "https://b/265_1080.mp4"
+    assert picked.backup_urls[2] == "https://m/265_1080.mp4?sign=1"
+    assert "https://b/265_private.mp4" not in (picked.url, *picked.backup_urls)
 
-    # When H.265 exceeds budget (60MB > 48MB), falls back to H.264 within 48MB
-    h265_over = {
+    # 2. Without originVideoKey: resolution strictly dominates (4K > 2K > 1080P > 720P > 540P),
+    #    even when higher resolution is H.264 and lower resolution is H.265.
+    res_ladder = {
         "media": {
             "stream": {
                 "h265": [
                     {
-                        "masterUrl": "https://m/265_big.mp4",
-                        "backupUrls": ["https://b/265_big.mp4"],
-                        "width": 2160,
-                        "height": 3840,
-                        "size": 60 * mb,
+                        "backupUrls": ["https://b/720_265.mp4"],
+                        "width": 1280,
+                        "height": 720,
+                        "size": 4 * mb,
+                        "streamType": 309,
                         "streamDesc": "WEB_309",
+                    },
+                    {
+                        "backupUrls": ["https://b/2k_265.mp4"],
+                        "width": 2560,
+                        "height": 1440,
+                        "size": 24 * mb,
+                        "streamType": 310,
+                        "streamDesc": "WEB_310",
+                    },
+                ],
+                "h264": [
+                    {
+                        "backupUrls": ["https://b/4k_264.mp4"],
+                        "width": 3840,
+                        "height": 2160,
+                        "size": 40 * mb,
+                        "streamType": 261,
+                        "streamDesc": "2160p_261",
+                    },
+                    {
+                        "backupUrls": ["https://b/1080_264.mp4"],
+                        "width": 1920,
+                        "height": 1080,
+                        "size": 14 * mb,
+                        "streamType": 261,
+                        "streamDesc": "1080p_261",
+                    },
+                ],
+            }
+        }
+    }
+    picked_4k = _pick_best_video_stream(res_ladder, max_video_size_bytes=48 * mb)
+    assert picked_4k is not None
+    assert (picked_4k.url, *picked_4k.backup_urls) == (
+        "https://b/4k_264.mp4",
+        "https://b/2k_265.mp4",
+        "https://b/1080_264.mp4",
+        "https://b/720_265.mp4",
+    )
+
+    # 3. When 4K exceeds budget (40MB > 30MB), picks 2K (24MB) -> 1080P -> 720P
+    picked_2k = _pick_best_video_stream(res_ladder, max_video_size_bytes=30 * mb)
+    assert picked_2k is not None
+    assert picked_2k.url == "https://b/2k_265.mp4"
+
+    # 4. 1080P H.264 beats 720P H.265
+    h264_1080_vs_h265_720 = {
+        "media": {
+            "stream": {
+                "h265": [
+                    {
+                        "backupUrls": ["https://b/720_265.mp4"],
+                        "width": 1280,
+                        "height": 720,
+                        "size": 3 * mb,
+                        "streamType": 309,
                     }
                 ],
                 "h264": [
                     {
-                        "masterUrl": "https://m/264_ok.mp4",
-                        "backupUrls": ["https://b/264_ok.mp4"],
-                        "width": 1080,
-                        "height": 1920,
-                        "size": 30 * mb,
-                        "streamDesc": "WEB_259",
+                        "backupUrls": ["https://b/1080_264.mp4"],
+                        "width": 1920,
+                        "height": 1080,
+                        "size": 12 * mb,
+                        "streamType": 261,
                     }
                 ],
             }
         }
     }
-    picked_fb = _pick_best_video_stream(h265_over, max_video_size_bytes=48 * mb)
-    assert picked_fb is not None
-    assert picked_fb.url == "https://b/264_ok.mp4"
+    picked_1080 = _pick_best_video_stream(h264_1080_vs_h265_720, max_video_size_bytes=48 * mb)
+    assert picked_1080 is not None
+    assert picked_1080.url == "https://b/1080_264.mp4"
 
-    # Empty stream -> originVideoKey fallback
+    # 5. Same resolution: watermark-free stream (258 / 309) beats watermarked streamType 259
+    same_res_wm = {
+        "media": {
+            "stream": {
+                "h264": [
+                    {
+                        "backupUrls": ["https://b/720_wm_259.mp4"],
+                        "width": 960,
+                        "height": 720,
+                        "size": 2 * mb,
+                        "videoBitrate": 900000,
+                        "streamType": 259,
+                        "streamDesc": "MINI_APP_259",
+                    },
+                    {
+                        "backupUrls": ["https://b/720_clean_258.mp4"],
+                        "width": 960,
+                        "height": 720,
+                        "size": 2 * mb,
+                        "videoBitrate": 700000,
+                        "streamType": 258,
+                        "streamDesc": "X264_MP4",
+                    },
+                ],
+            }
+        }
+    }
+    picked_clean = _pick_best_video_stream(same_res_wm, max_video_size_bytes=48 * mb)
+    assert picked_clean is not None
+    assert picked_clean.url == "https://b/720_clean_258.mp4"
+
+    # 6. Empty stream -> originVideoKey (bd + hw)
     picked_origin = _pick_best_video_stream(
         {"consumer": {"originVideoKey": "pre_post/only_origin"}},
         max_video_size_bytes=48 * mb,
     )
     assert picked_origin is not None
     assert picked_origin.url == "https://sns-video-bd.xhscdn.com/pre_post/only_origin"
+    assert picked_origin.backup_urls == ("https://sns-video-hw.xhscdn.com/pre_post/only_origin",)
+
+
+def test_h5_cookie_free_origin_video_key_fallback() -> None:
+    note_id = "6a8a00000000000000000001"
+    seen_h5_cookies: list[str] = []
+    h5_calls: list[str] = []
+
+    async def detail(req: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "success": True,
+                "data": {
+                    "note": {
+                        "noteId": note_id,
+                        "xsecToken": "tok_abc",
+                        "title": "PC 缺原片 key 的视频",
+                        "desc": "",
+                        "type": "video",
+                        "video": {
+                            "media": {
+                                "stream": {
+                                    "h264": [
+                                        {
+                                            "width": 960,
+                                            "height": 720,
+                                            "size": 2 * 1024 * 1024,
+                                            "streamType": 259,
+                                            "streamDesc": "MINI_APP_259",
+                                            "backupUrls": ["http://bak/720_259.mp4"],
+                                        }
+                                    ]
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+        )
+
+    async def h5_page(req: web.Request) -> web.Response:
+        h5_calls.append(str(req.rel_url))
+        seen_h5_cookies.append(req.headers.get("Cookie", ""))
+        html = (
+            "<html><script>window.__INITIAL_STATE__="
+            '{"noteData":{"data":{"noteData":{"noteId":"'
+            + note_id
+            + '","video":{"consumer":{"originVideoKey":"pre_post/native_1080p_key"},"extra":undefined}}}}}'
+            "</script></html>"
+        )
+        return web.Response(text=html, content_type="text/html")
+
+    async def _run() -> None:
+        async def _exercise(base_url: str) -> None:
+            client = XhsMcpClient(
+                XhsMcpConfig(base_url=base_url),
+                h5_origin_base_url=base_url,
+            )
+            try:
+                note = await client.get_note_detail(note_id, "tok_abc")
+                assert len(h5_calls) == 1
+                assert f"/discovery/item/{note_id}" in h5_calls[0]
+                assert seen_h5_cookies == [""]
+                assert len(note.media) == 1
+                assert note.media[0].url == "https://sns-video-bd.xhscdn.com/pre_post/native_1080p_key"
+                assert note.media[0].backup_urls == (
+                    "https://sns-video-hw.xhscdn.com/pre_post/native_1080p_key",
+                    "http://bak/720_259.mp4",
+                )
+            finally:
+                await client.close()
+
+        await _with_mock_server(
+            {
+                "POST /api/v1/feeds/detail": detail,
+                f"GET /discovery/item/{note_id}": h5_page,
+            },
+            _exercise,
+        )
+
+    asyncio.run(_run())
 
 
 def test_live_photo_h265_priority_and_backup_urls() -> None:

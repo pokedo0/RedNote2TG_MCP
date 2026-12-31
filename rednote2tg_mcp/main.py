@@ -73,7 +73,10 @@ async def async_main(config_path: str | Path | None = None) -> None:
         timezone_name=config.schedule.timezone,
     )
     rules = KeywordRuleEngine(config.keywords)
-    downloader = MediaDownloader(config.storage.media_temp_dir)
+    downloader = MediaDownloader(
+        config.storage.media_temp_dir,
+        max_video_size_mb=config.publishing.max_video_size_mb,
+    )
     publisher = TelegramPublisher(
         bot,
         config.telegram.channel_id,

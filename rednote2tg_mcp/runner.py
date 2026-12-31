@@ -104,6 +104,10 @@ class PublishJobRunner:
                 upload_live_photo=new_config.publishing.upload_live_photo,
                 max_video_size_mb=new_config.publishing.max_video_size_mb,
             )
+        if hasattr(self.downloader, "update_options"):
+            self.downloader.update_options(
+                max_video_size_mb=new_config.publishing.max_video_size_mb,
+            )
         self.cookie_store = CookieStore(
             new_config.xhs_mcp.cookies_path,
             fallback_seed=new_config.xhs_mcp.fallback_fp_seed,
